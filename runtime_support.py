@@ -164,7 +164,7 @@ def build_id(directory):
     """
     root = Path(directory)
     files = [root / name for name in (
-        'ccproxy.py', 'runtime_support.py', 'diagnostics.py', 'kimi.py',
+        'ccproxy.py', 'runtime_support.py', 'diagnostics.py', 'kimi.py', 'gpt.py',
         'tools/log_stats.py', 'tools/dashboard.html')]
     try:
         files.extend(sorted((root / 'descriptors').glob('*.fdp')))

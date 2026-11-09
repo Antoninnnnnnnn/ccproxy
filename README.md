@@ -143,6 +143,7 @@ whatever your Codex config already says; only what it delegates changes.
 | `--plain` | cancel `CCPROXY_ALWAYS=1` for this one run (an explicit `--devin`/`--or`/`--codex` still wins) |
 | `--` | everything after it passes through verbatim |
 | `--kimi-add [name]`, `--kimi-list`, `--kimi-remove name` | manage the Kimi Code accounts (see [Kimi models](#kimi-models-in-claude-code)); nothing is launched |
+| `--gpt-add [name] [--device]`, `--gpt-list`, `--gpt-remove name` | manage the extra ChatGPT accounts the gpt-* route fails over to (see [A second ChatGPT account](#a-second-chatgpt-account)); nothing is launched |
 | `--status`, `--doctor`, `--explain` | local diagnostics (see [stability controls](docs/stability.md)); recognised in the first position or after ccproxy's own flags (`ccproxy --d --status`), as long as the position is unambiguous |
 
 | variable | effect |
@@ -540,6 +541,32 @@ Linux, installs and starts the systemd user unit `sidecar/claude-code-proxy.serv
 restarted, since that cuts its GPT turns: pass `--restart`, or restart it when
 idle. A unit edited by hand is left alone unless `--force`.
 
+### A second ChatGPT account
+
+When the first ChatGPT account has used its whole quota, gpt-* turns can go to a
+second one. It is failover, not rotation: the first account serves every turn
+for as long as it can, and only the sidecar's own "usage limit reached" refusal
+(HTTP 429 with `x-should-retry: false`, always sent before any content reaches
+the client) takes it out, until the reset time the sidecar reports (never more
+than 30 minutes at a time, `CCPROXY_GPT_MAX_BLOCK`; it is tried again after).
+A plain rate limit, an overload or a 5xx changes nothing. The refused turn is
+served by the next account in the same request, so the client sees no error.
+Summaries and the advisor follow the same rule. With one account nothing
+changes.
+
+    ccproxy --gpt-add second            # signs in (browser), starts a 2nd sidecar on :18766
+    ccproxy --gpt-add second --device   # no browser: a code to enter on the ChatGPT page
+    ccproxy --gpt-list                  # accounts, sidecar up or down, which login
+    ccproxy --gpt-remove second
+
+Each account is its own claude-code-proxy sidecar with its own login directory
+(`CCP_CONFIG_DIR`), listed in `<data dir>/gpt/accounts.json` and picked up within
+30 seconds. `--gpt-add` refuses a login that is the first account again.
+`CCPROXY_GPT_UPSTREAMS` (comma-separated URLs, in priority order) replaces the
+list. The service logs `gpt: account=<name> model=...` for every turn. The first
+sidecar (:18765) is never restarted by this. Codex CLI sessions (`--cx`) use
+Codex's own login and do not fail over.
+
 ### Kimi models in Claude Code
 
 A Kimi Code subscription comes with an API key (`sk-kimi-...`, the one its CLI
@@ -643,6 +670,25 @@ conversation before it goes upstream, and the incidents worth watching — with 
 last non-routine log lines streaming underneath. `GET /api/stats` returns the
 same figures as JSON. The log is re-read on demand and cached for a few seconds,
 so several open tabs cost one pass.
+
+## Restarting the service without cutting a turn
+
+A service running older code than the files on disk is replaced by the next
+launch (`ccdc`, `ccdr`, any `ccproxy --d`), and the old process is **not**
+killed: it gets SIGTERM, closes its port at once, and finishes every request it
+holds (up to `CCPROXY_DRAIN`, 2400 s) while the new process takes the port. The
+turns and agents already running are not interrupted, and nothing has to be
+restarted by hand. It applies only when the running service's drain covers its
+rate-limit wait budget (the defaults do); otherwise the launcher keeps the
+busy service and says how to restart it when idle.
+
+To do it without opening a session:
+
+    .venv/bin/python -c "import launcher,sys; sys.exit(0 if launcher.ensure_service() else 1)"
+
+It prints `replacing a service running older code; its N request(s) in flight
+finish in the old process`. For the old process to still be there for a while
+afterwards is expected. The GPT sidecars are separate and not restarted by this.
 
 ## Local diagnostics and stability controls
 

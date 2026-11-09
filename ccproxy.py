@@ -46,6 +46,7 @@ import uuid
 from datetime import datetime
 import runtime_support
 from runtime_support import CONFIG_FIELDS, PortLock, build_id, hello_proof, service_secret, swe_enabled
+import gpt
 import kimi
 from http.cookiejar import DefaultCookiePolicy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -266,6 +267,21 @@ def gpt_error(status, text, body):
                 f"prompt is too long: {estimate_tokens(body)} tokens > "
                 f"{gpt_context_tokens(body.get('model'))} maximum")
     return None
+
+
+def gpt_spent(acct, status, headers, text):
+    """Whether this refusal is `acct` having used its whole quota, with another
+    account to go to; the account is then out of rotation until its window
+    reopens. False for anything else — a plain rate limit, an overload, a 5xx —
+    and always False with one account, where the refusal goes to the client as
+    it always did."""
+    if acct is None or len(GPT_POOL.snapshot()) < 2:
+        return False
+    seconds = gpt.usage_limit(status, headers, text)
+    if seconds is None:
+        return False
+    GPT_POOL.block(acct, seconds)
+    return True
 
 
 def kimi_error(status, text, body, why=None):
@@ -631,8 +647,12 @@ def gpt_advice(messages, turn_blocks, turn=None, key=None):
         left = deadline - time.time()
         if left <= 0:
             return "the advisor took too long", False
+        acct, wait = GPT_POOL.claim()
+        if acct is None:
+            return ("the advisor has no ChatGPT account with quota left"
+                    if wait else "the advisor has no GPT sidecar"), False
         try:
-            r = SESSION.post(GPT_UPSTREAM + "/v1/messages", json=payload,
+            r = SESSION.post(acct["url"] + "/v1/messages", json=payload,
                              headers=headers, timeout=(10, max(10.0, left)))
         except requests.RequestException as e:
             drops += 1
@@ -654,6 +674,8 @@ def gpt_advice(messages, turn_blocks, turn=None, key=None):
                   flush=True)
             return (text, True) if text else ("the advisor gave no answer", False)
         body = r.text[:2000]
+        if gpt_spent(acct, r.status_code, r.headers, body):
+            continue
         if (r.status_code == 413 or "too long" in body.lower()) and not shrunk:
             shrunk, rendered = True, rendered[-len(rendered) // 2:]
             continue
@@ -1373,6 +1395,9 @@ _scan = {"at": 0.0, "sig": None}
 # The Kimi Code accounts, read from <data dir>/kimi/*.key (or
 # CCPROXY_KIMI_KEYS) on first use and rescanned like the Devin credentials.
 KIMI_POOL = kimi.Pool(DATA_DIR, RESCAN_EVERY)
+# ChatGPT accounts, in priority order: the first serves until its quota is
+# spent (see gpt.py). With one account nothing here changes anything.
+GPT_POOL = gpt.Pool(DATA_DIR, lambda: GPT_UPSTREAM, RESCAN_EVERY)
 RELAYED_SSE = {"claude", "gpt", "kimi"}
 
 
@@ -2758,13 +2783,17 @@ class _GptSummaries:
     def claim(self):
         """(url, headers, account) for one attempt, or (None, wait, None)
         when nothing can take it now (wait None: never)."""
-        return (GPT_UPSTREAM + "/v1/messages",
-                {"anthropic-version": "2023-06-01"}, None)
+        acct, wait = GPT_POOL.claim()
+        if acct is None:
+            return None, wait, None
+        return (acct["url"] + "/v1/messages",
+                {"anthropic-version": "2023-06-01"}, acct)
 
     def refused(self, acct, response):
-        """Whether the refusal was the account's, and another may be tried
-        at once."""
-        return False
+        """Whether the refusal was the account's quota, and the next account
+        may be tried at once."""
+        return gpt_spent(acct, response.status_code, response.headers,
+                         response.text[:4000])
 
 
 class _KimiSummaries(_GptSummaries):
@@ -5254,12 +5283,36 @@ class Handler(BaseHTTPRequestHandler):
                 body = prepared
                 raw = json.dumps(body).encode()
         original, committed = body, False
-        for attempt in (0, 1):
+        avoid, compacted_harder = set(), False
+        for _ in range(len(GPT_POOL.snapshot()) + 3):
+            acct, wait = GPT_POOL.claim(avoid)
+            if acct is None:
+                if wait is None:
+                    status, kind, message, wait = (
+                        503, "api_error", "ccproxy has no GPT sidecar to "
+                        "send this to", None)
+                else:
+                    status, kind, message = (
+                        429, "rate_limit_error",
+                        f"every ChatGPT account is out of quota; the first is "
+                        f"back in {wait:.0f}s")
+                print(f"route=gpt model={model} status={status} (no account)",
+                      flush=True)
+                if committed:
+                    self.send_sse_error(kind, message)
+                else:
+                    self.send_error_json(status, kind, message,
+                                         int(wait) + 1 if wait else None)
+                self.close_connection = True
+                return
+            upstream = acct["url"]
+            # Which ChatGPT account serves the turn, as the kimi route says it.
+            print(f"gpt: account={acct['name']} model={model}", flush=True)
             on_usage = None
             if agent:
                 key = "gpt\0" + _conv_key(original)
                 count = len(original.get("messages") or [])
-                body, committed = self.compact_gpt(original, force=attempt > 0,
+                body, committed = self.compact_gpt(original, force=compacted_harder,
                                                    committed=committed)
                 if body is None:
                     return
@@ -5273,22 +5326,38 @@ class Handler(BaseHTTPRequestHandler):
                             _gpt_usage.pop(next(iter(_gpt_usage)))
                         _gpt_usage[key] = (count, total, sent, shrunk)
 
-            def on_error(status, text, body=body, retry=agent and not attempt):
+            why = {}
+
+            def on_error(status, text, body=body, acct=acct, why=why,
+                         retry=agent and not compacted_harder):
+                if gpt_spent(acct, status,
+                             getattr(self, "upstream_headers", None), text):
+                    avoid.add(acct["url"])
+                    why["retry"] = "account"
+                    return RETRY
                 if retry and status == 413 and "context" in text.lower():
+                    why["retry"] = "compact"
                     return RETRY
                 return gpt_error(status, text, body)
 
             if advisor:
-                sent = self.relay_advisor(body, model, GPT_UPSTREAM + self.path,
+                sent = self.relay_advisor(body, model, upstream + self.path,
                                           "gpt", strip=GPT_STRIPPED,
                                           committed=committed,
                                           on_usage=on_usage, on_error=on_error)
             else:
-                sent = self.relay(raw, model, GPT_UPSTREAM + self.path, "gpt",
+                sent = self.relay(raw, model, upstream + self.path, "gpt",
                                   strip=GPT_STRIPPED, committed=committed,
                                   on_usage=on_usage, on_error=on_error)
             if sent is not RETRY:
                 return
+            if why.get("retry") == "compact":
+                compacted_harder = True
+        if committed:
+            self.send_sse_error("api_error", "ChatGPT refused every attempt")
+        else:
+            self.send_error_json(502, "api_error", "ChatGPT refused every attempt")
+        self.close_connection = True
 
     def serve_kimi(self, body, model, path):
         """Relay a Claude Code kimi-* turn to Kimi Code with a key ccproxy holds.
@@ -5550,6 +5619,7 @@ class Handler(BaseHTTPRequestHandler):
                     "POST", url, data=json.dumps(current).encode(),
                     headers=headers, stream=True, allow_redirects=False,
                     timeout=(15, RELAY_READ_TIMEOUT))
+                self.upstream_headers = response.headers
                 if response.status_code >= 400:
                     consumed = response.raw.read(decode_content=False)
                     text = ("" if response.headers.get("content-encoding")

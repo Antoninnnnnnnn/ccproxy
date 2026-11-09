@@ -24,6 +24,7 @@ import time
 import urllib.request
 import runtime_support
 from runtime_support import build_id, hello_proof, service_secret, startup_lock, swe_enabled
+import gpt
 import kimi
 
 def _port_env(name, default):
@@ -739,13 +740,25 @@ def service_state():
     if not _listener_is_ours():
         return "foreign", {}
     nonce = secrets.token_hex(16)
-    try:
-        with _opener.open(f"http://{HOST}:{PORT}/api/hello?nonce={nonce}",
-                          timeout=3) as r:
-            info = json.loads(r.read())
-    except Exception:
-        # A ccproxy old enough to predate /api/hello still answers /v1/models.
-        return ("stale", {}) if listening() else ("foreign", {})
+    info = None
+    for attempt in range(3):
+        try:
+            with _opener.open(f"http://{HOST}:{PORT}/api/hello?nonce={nonce}",
+                              timeout=3) as r:
+                info = json.loads(r.read())
+            break
+        except Exception:
+            # A ccproxy old enough to predate /api/hello still answers
+            # /v1/models.
+            if listening():
+                return "stale", {}
+            # Both missed: a busy or restarting ccproxy looks exactly like
+            # this for a moment, and "foreign" is the one answer that makes the
+            # launcher refuse to start. Look again before saying it.
+            if attempt < 2:
+                time.sleep(1.0)
+    if info is None:
+        return "foreign", {}
     # A well-formed JSON reply that is not an object (e.g. a foreign service
     # that happens to answer with a JSON array) must not crash the launcher.
     # "devinx" is this service under its former name: stale, not foreign.
@@ -1162,6 +1175,7 @@ def _diagnostic_flag(argv):
 
 
 KIMI_FLAGS = ("--kimi-add", "--kimi-list", "--kimi-remove")
+GPT_FLAGS = ("--gpt-add", "--gpt-list", "--gpt-remove")
 
 
 def _kimi_flag(argv):
@@ -1171,7 +1185,7 @@ def _kimi_flag(argv):
     `--devin --dangerously-skip-permissions` first), but never past `--` or
     behind a positional, where it would be text meant for the client."""
     for i, a in enumerate(argv):
-        if a in KIMI_FLAGS:
+        if a in KIMI_FLAGS or a in GPT_FLAGS:
             return a, argv[i + 1:]
         if a == "--" or not a.startswith("-"):
             return None
@@ -1185,6 +1199,10 @@ def main():
     account = _kimi_flag(sys.argv[1:])
     if account is not None:
         # Account management, not a session: nothing is started or launched.
+        if account[0] in GPT_FLAGS:
+            return gpt.main(account[0], account[1], data_dir(),
+                            os.environ.get("CCPROXY_GPT_UPSTREAM",
+                                           "http://127.0.0.1:18765"))
         return kimi.main(account[0], account[1], data_dir())
     flag = _diagnostic_flag(sys.argv[1:])
     if flag is not None:
