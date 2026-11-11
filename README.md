@@ -543,16 +543,30 @@ idle. A unit edited by hand is left alone unless `--force`.
 
 ### A second ChatGPT account
 
-When the first ChatGPT account has used its whole quota, gpt-* turns can go to a
+When the first ChatGPT account has used its whole quota, gpt-* turns go to a
 second one. It is failover, not rotation: the first account serves every turn
-for as long as it can, and only the sidecar's own "usage limit reached" refusal
-(HTTP 429 with `x-should-retry: false`, always sent before any content reaches
-the client) takes it out, until the reset time the sidecar reports (never more
-than 30 minutes at a time, `CCPROXY_GPT_MAX_BLOCK`; it is tried again after).
-A plain rate limit, an overload or a 5xx changes nothing. The refused turn is
-served by the next account in the same request, so the client sees no error.
-Summaries and the advisor follow the same rule. With one account nothing
-changes.
+for as long as it can. An account is taken out in two ways, both only for a
+spent quota:
+
+- **its own refusal**: the sidecar's "usage limit reached" (HTTP 429 with
+  `x-should-retry: false`, always sent before any content reaches the client).
+  The refused turn is served by the next account in the same request, so the
+  client sees no error;
+- **a reading of its usage** (ChatGPT's `wham/usage`, the endpoint the Codex CLI
+  uses), taken by the service four seconds after it starts and then every hour
+  (`CCPROXY_GPT_VERIFY_EVERY`). An account already spent is skipped from the
+  first turn, with no refused request to learn it, and a spent one is read again
+  every hour, so a reset OpenAI does by hand lets it back in within the hour.
+
+A spent account stays out until the reset it reports. When its usage cannot be
+read (expired token, no login file, network) it is simply tried by a turn again,
+and an account without a login file to read (`CCPROXY_GPT_UPSTREAMS`) is never
+kept out more than 30 minutes (`CCPROXY_GPT_MAX_BLOCK`). The reading only reads
+the sidecar's access token; it never refreshes it, since using the refresh token
+would rotate it under the sidecar. A plain rate limit, an overload or a 5xx
+changes nothing. Summaries and the advisor follow the same rule. With one
+account nothing changes. When every account is spent the client gets a 429 whose
+`retry-after` is at most an hour.
 
     ccproxy --gpt-add second            # signs in (browser), starts a 2nd sidecar on :18766
     ccproxy --gpt-add second --device   # no browser: a code to enter on the ChatGPT page

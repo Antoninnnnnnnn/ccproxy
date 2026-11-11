@@ -9,11 +9,20 @@ and signs it in, and are kept in `<data dir>/gpt/accounts.json`.
 `CCPROXY_GPT_UPSTREAMS` (comma-separated URLs, in order) replaces the list.
 
 Failover, not rotation. Accounts have a priority: the first one serves every
-turn for as long as it can. Only the sidecar's own "usage limit reached"
-refusal (HTTP 429 with `x-should-retry: false`, always sent before any content
-reaches the client) takes an account out, and only until the reset time the
-sidecar reports. A plain rate limit, an overload or a 5xx changes nothing. The
-moment the first account's window reopens, turns go back to it.
+turn for as long as it can. An account is taken out in two ways, both for a
+spent quota only: the sidecar's own "usage limit reached" refusal (HTTP 429 with
+`x-should-retry: false`, always sent before any content reaches the client), and
+a reading of the account's usage (ChatGPT's wham/usage, the endpoint the Codex
+CLI uses) which the service takes when it starts and then every hour. So an
+account already spent is skipped from the first turn, without a refused request
+to learn it, and a spent one is looked at again every hour in case OpenAI reset
+it by hand. A plain rate limit, an overload or a 5xx changes nothing. The moment
+the first account's window reopens, turns go back to it.
+
+The reading only ever reads the sidecar's login file (the access token, never
+the refresh token: using that would rotate it under the sidecar). When it cannot
+be read (expired token, no file, network), the account is simply tried by a turn
+again, as before.
 
 Standard library only, like kimi.py: the launcher imports it for the add command.
 """
@@ -31,15 +40,22 @@ import urllib.request
 
 NAME_SHAPE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 FIRST_PORT = 18765
-# A usage-limit window can be hours or days off. The reset the sidecar reports
-# is used, but never trusted for longer than this: a refused probe costs one
+# A usage-limit window can be hours or days off. An account whose usage can be
+# read is blocked until the reset it reports and looked at again every
+# VERIFY_EVERY, since OpenAI sometimes resets by hand. One whose usage cannot
+# be read is never trusted for longer than MAX_BLOCK: a refused probe costs one
 # request and is retried on the next account at once, while an account blocked
-# for days that was in fact restored (plan upgrade, a reading gone stale) would
-# sit idle.
+# for days that was in fact restored would sit idle.
 MAX_BLOCK = float(os.environ.get("CCPROXY_GPT_MAX_BLOCK", "1800"))
+VERIFY_EVERY = float(os.environ.get("CCPROXY_GPT_VERIFY_EVERY", "3600"))
+# After a reading that failed.
+RETRY_VERIFY = 600.0
 MIN_BLOCK = 30.0
 # When the refusal carries no reset time.
 DEFAULT_BLOCK = 600.0
+LONGEST_BLOCK = 14 * 86400.0
+DEFAULT_PRIMARY = "http://127.0.0.1:18765"
+USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 
 
 def usage_limit(status, headers, text=""):
@@ -59,7 +75,68 @@ def usage_limit(status, headers, text=""):
         seconds = float(h["anthropic-ratelimit-unified-reset"]) - time.time()
     except (KeyError, TypeError, ValueError):
         seconds = DEFAULT_BLOCK
-    return min(max(seconds, MIN_BLOCK), MAX_BLOCK)
+    return min(max(seconds, MIN_BLOCK), LONGEST_BLOCK)
+
+
+def spent(raw):
+    """None when the account has quota, else the epoch its window reopens (0.0 if
+    the reading does not say). `raw` is ChatGPT's wham/usage answer. A real
+    exhausted one: allowed false, limit_reached true, a window at 100 with its
+    reset_at. With more than one full window the account is back when the last
+    reopens."""
+    limit = (raw or {}).get("rate_limit") or {}
+    windows = [w for w in (limit.get("primary_window"), limit.get("secondary_window"))
+               if isinstance(w, dict)]
+
+    def number(value):
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    full = [w for w in windows if (number(w.get("used_percent")) or 0) >= 100]
+    if not (limit.get("limit_reached") is True or limit.get("allowed") is False or full):
+        return None
+    resets = [number(w.get("reset_at")) for w in (full or windows)]
+    resets = [r for r in resets if r]
+    return float(max(resets)) if resets else 0.0
+
+
+def default_auth_path():
+    """Where the first sidecar keeps its login (claude-code-proxy's own rule)."""
+    base = os.environ.get("CCP_CONFIG_DIR")
+    if not base:
+        if sys.platform == "win32":
+            base = os.path.join(os.environ.get("APPDATA")
+                                or os.path.expanduser("~"), "claude-code-proxy")
+        elif sys.platform == "darwin":
+            base = os.path.expanduser("~/.config/claude-code-proxy")
+        else:
+            base = os.path.join(os.environ.get("XDG_CONFIG_HOME")
+                                or os.path.expanduser("~/.config"), "claude-code-proxy")
+    return os.path.join(base, "codex", "auth.json")
+
+
+def usage_headers(auth_path):
+    """The request headers for ChatGPT's usage endpoint, from the login in
+    `auth_path`. Only the access token is read, never refreshed here (the
+    sidecar owns the refresh token) and nothing of it is printed. A login that
+    is missing or expired raises: it cannot be read."""
+    with open(auth_path, encoding="utf-8") as fh:
+        auth = json.load(fh)
+    token, account = auth.get("access"), auth.get("accountId")
+    expires = auth.get("expires")
+    if not token or not account:
+        raise LookupError("no login")
+    if isinstance(expires, (int, float)) and expires / 1000.0 < time.time():
+        raise LookupError("token expired")
+    return {"Authorization": "Bearer " + token, "ChatGPT-Account-ID": account,
+            "User-Agent": "codex-cli"}
+
+
+def fetch_usage(auth_path, timeout=15):
+    """ChatGPT's usage answer for the login in `auth_path` (standard library;
+    the service uses its own session, see ccproxy._gpt_fetch_usage)."""
+    request = urllib.request.Request(USAGE_URL, headers=usage_headers(auth_path))
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
 
 
 # --- accounts ----------------------------------------------------------------
@@ -101,10 +178,17 @@ def load_accounts(data_dir, primary_url):
         urls = [u.strip().rstrip("/") for u in env.split(",") if u.strip()]
         return [{"name": "main" if i == 0 else f"gpt{i + 1}", "url": u}
                 for i, u in enumerate(urls)]
-    out = [{"name": "main", "url": primary_url.rstrip("/")}]
+    first = primary_url.rstrip("/")
+    # The first account's login is the default sidecar's only when that is the
+    # sidecar it is: another one would be another login.
+    out = [{"name": "main", "url": first,
+            "auth": default_auth_path() if first == DEFAULT_PRIMARY else None}]
     for entry in _read(data_dir):
+        cfg = entry.get("config_dir")
         out.append({"name": entry["name"],
-                    "url": f"http://127.0.0.1:{entry['port']}"})
+                    "url": f"http://127.0.0.1:{entry['port']}",
+                    "auth": (os.path.join(cfg, "codex", "auth.json")
+                             if isinstance(cfg, str) and cfg else None)})
     return out
 
 
@@ -151,9 +235,9 @@ class Pool:
         for f in load_accounts(self.data_dir, primary):
             a = known.get(f["url"])
             if a is None:
-                a = {**f, "blocked_until": 0.0}
+                a = {**f, "blocked_until": 0.0, "verify_at": 0.0}
             else:
-                a["name"] = f["name"]
+                a["name"], a["auth"] = f["name"], f.get("auth")
             merged.append(a)
         self.accounts = merged
 
@@ -176,12 +260,85 @@ class Pool:
                                       for a in self.accounts) - now)
 
     def block(self, acct, seconds):
+        """Take the account out for `seconds` after its own refusal. One whose
+        usage can be read is kept out until its reset and looked at again every
+        VERIFY_EVERY; one that cannot is trusted for MAX_BLOCK at most."""
         with self.lock:
-            until = time.time() + seconds
+            now = time.time()
+            if not acct.get("auth"):
+                seconds = min(seconds, MAX_BLOCK)
+            until = now + seconds
             if until > acct["blocked_until"]:
                 acct["blocked_until"] = until
+            acct["verify_at"] = now + VERIFY_EVERY
         print(f"ccproxy: GPT account {acct['name']} is out of quota; turns go "
               f"to the next one for {seconds:.0f}s", flush=True)
+
+    def verify(self, fetch=fetch_usage, now=None):
+        """Read the usage of every account that is due, and act on it: a spent
+        account is taken out until its reset (so the first turn already goes to
+        the next account), a blocked one that has quota again is let back in, and
+        one that cannot be read is let back to be tried by a turn. Returns the
+        changes, as (name, what). The reads happen outside the lock: `claim` is on
+        the path of every turn."""
+        now = time.time() if now is None else now
+        with self.lock:
+            self._rescan(now)
+            due = [(a["url"], a["name"], a["auth"]) for a in self.accounts
+                   if a.get("auth") and a.get("verify_at", 0.0) <= now]
+        changes = []
+        for url, name, auth in due:
+            try:
+                reset = spent(fetch(auth))
+                outcome = ("ok", reset)
+            except Exception as error:      # unreadable for any reason: not an answer
+                outcome = ("error", type(error).__name__)
+            with self.lock:
+                acct = next((a for a in self.accounts if a["url"] == url), None)
+                if acct is None:
+                    continue
+                blocked = acct["blocked_until"] > now
+                if outcome[0] == "ok" and outcome[1] is not None:
+                    seconds = (outcome[1] - now) if outcome[1] else DEFAULT_BLOCK
+                    acct["blocked_until"] = now + min(max(seconds, MIN_BLOCK), LONGEST_BLOCK)
+                    acct["verify_at"] = now + VERIFY_EVERY
+                    if not blocked:
+                        changes.append((name, "spent"))
+                elif outcome[0] == "ok":
+                    acct["verify_at"] = now + VERIFY_EVERY
+                    if blocked:
+                        acct["blocked_until"] = 0.0
+                        changes.append((name, "back"))
+                else:
+                    acct["verify_at"] = now + RETRY_VERIFY
+                    if blocked:
+                        acct["blocked_until"] = 0.0
+                        changes.append((name, "unreadable:" + outcome[1]))
+        for name, what in changes:
+            if what == "spent":
+                print(f"ccproxy: GPT account {name} has no quota left (usage "
+                      f"reading); turns go to the next one until it resets",
+                      flush=True)
+            elif what == "back":
+                print(f"ccproxy: GPT account {name} has quota again (usage "
+                      f"reading); back in rotation", flush=True)
+            else:
+                print(f"ccproxy: GPT account {name}: usage could not be read "
+                      f"({what.split(':', 1)[1]}); the next turn will try it",
+                      flush=True)
+        return changes
+
+    def watch(self, fetch=fetch_usage, tick=60.0, first_after=3.0):
+        """The service's background check: a first reading soon after it starts,
+        then whatever is due, looked at every `tick`. Never raises."""
+        time.sleep(first_after)
+        while True:
+            try:
+                self.verify(fetch)
+            except Exception as error:
+                print(f"ccproxy: GPT usage check failed ({type(error).__name__})",
+                      flush=True)
+            time.sleep(tick)
 
     def status(self):
         """For the dashboard and --gpt-list: name, and for how long blocked."""

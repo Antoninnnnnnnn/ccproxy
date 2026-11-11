@@ -269,6 +269,14 @@ def gpt_error(status, text, body):
     return None
 
 
+def _gpt_fetch_usage(auth_path):
+    """ChatGPT's usage for one account's login, through the service's session."""
+    r = SESSION.get(gpt.USAGE_URL, headers=gpt.usage_headers(auth_path),
+                    timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
 def gpt_spent(acct, status, headers, text):
     """Whether this refusal is `acct` having used its whole quota, with another
     account to go to; the account is then out of rotation until its window
@@ -5295,14 +5303,19 @@ class Handler(BaseHTTPRequestHandler):
                     status, kind, message = (
                         429, "rate_limit_error",
                         f"every ChatGPT account is out of quota; the first is "
-                        f"back in {wait:.0f}s")
+                        f"back in {wait / 3600:.1f} h" if wait >= 5400 else
+                        f"every ChatGPT account is out of quota; the first is "
+                        f"back in {wait / 60:.0f} min")
                 print(f"route=gpt model={model} status={status} (no account)",
                       flush=True)
                 if committed:
                     self.send_sse_error(kind, message)
                 else:
+                    # Never more than an hour: Claude Code sleeps for the whole
+                    # of a retry-after, and every account is looked at again
+                    # that often anyway (gpt.VERIFY_EVERY).
                     self.send_error_json(status, kind, message,
-                                         int(wait) + 1 if wait else None)
+                                         min(int(wait) + 1, 3600) if wait else None)
                 self.close_connection = True
                 return
             upstream = acct["url"]
@@ -6451,6 +6464,10 @@ if __name__ == "__main__":
             window, key = Handler.stats_window(query)
             _stats_slot(key, window)["ready"].wait(120)
     threading.Thread(target=_warm, daemon=True).start()
+    # The ChatGPT accounts' usage, read at start and every hour: a spent account
+    # is skipped from the first turn and one reset by hand is let back in.
+    threading.Thread(target=GPT_POOL.watch, kwargs={"fetch": _gpt_fetch_usage},
+                     name="gpt-usage", daemon=True).start()
     if os.environ.get("CCPROXY_DUMP"):
         print(f"WARNING: CCPROXY_DUMP is set. Every request, including the full "
               f"conversation and any credentials the client sends, is being "

@@ -196,6 +196,150 @@ class FailoverTests(Base):
         self.assertLessEqual(self.pool.status()[0]["blocked_for"], gpt.MAX_BLOCK)
 
 
+def reading(spent=False, reset_in=300000):
+    """ChatGPT's usage answer: the shapes seen for a spent and an open account."""
+    if spent:
+        return {"rate_limit": {"allowed": False, "limit_reached": True,
+                               "primary_window": {"used_percent": 100,
+                                                  "reset_at": time.time() + reset_in},
+                               "secondary_window": None}}
+    return {"rate_limit": {"allowed": True, "limit_reached": False,
+                           "primary_window": {"used_percent": 3,
+                                              "reset_at": time.time() + 600000},
+                           "secondary_window": None}}
+
+
+class UsageReadingTests(Base):
+    """The service reads each account's usage at start and every hour, so a
+    spent account is skipped from the first turn and one reset by hand is let
+    back in."""
+
+    def setUp(self):
+        super().setUp()
+        for a in self.pool.snapshot():
+            a["auth"] = "/nowhere/" + a["name"]       # readable, as far as the pool knows
+        self.readings = {self.sidecars[0].url: reading(), self.sidecars[1].url: reading()}
+        self.calls = []
+
+    def fetch(self, auth):
+        self.calls.append(auth)
+        answer = self.readings[next(a["url"] for a in self.pool.snapshot()
+                                    if a["auth"] == auth)]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def test_a_spent_account_is_skipped_from_the_first_turn(self):
+        self.readings[self.a.url] = reading(spent=True)
+        self.assertEqual(self.pool.verify(self.fetch), [("main", "spent")])
+        self.assertEqual(self.turn()[0], 200)
+        # No request was refused to find that out.
+        self.assertEqual((len(self.a.seen), len(self.b.seen)), (0, 1))
+
+    def test_an_account_with_quota_is_left_alone(self):
+        self.assertEqual(self.pool.verify(self.fetch), [])
+        self.turn()
+        self.assertEqual((len(self.a.seen), len(self.b.seen)), (1, 0))
+
+    def test_it_is_looked_at_again_every_hour_and_let_back_in_when_reset(self):
+        self.readings[self.a.url] = reading(spent=True)
+        self.pool.verify(self.fetch)
+        n = len(self.calls)
+        # Not due yet: nothing is read.
+        self.assertEqual(self.pool.verify(self.fetch, now=time.time() + 1800), [])
+        self.assertEqual(len(self.calls), n)
+        # An hour later it is read, and OpenAI has reset it by hand.
+        self.readings[self.a.url] = reading()
+        self.assertEqual(self.pool.verify(self.fetch, now=time.time() + 3700),
+                         [("main", "back")])
+        self.turn()
+        self.assertEqual((len(self.a.seen), len(self.b.seen)), (1, 0))
+
+    def test_still_spent_after_an_hour_stays_out(self):
+        self.readings[self.a.url] = reading(spent=True)
+        self.pool.verify(self.fetch)
+        self.assertEqual(self.pool.verify(self.fetch, now=time.time() + 3700), [])
+        self.turn()
+        self.assertEqual(len(self.a.seen), 0)
+
+    def test_an_unreadable_account_is_tried_by_a_turn_as_before(self):
+        self.a.answer = usage_limit
+        self.turn()                                    # refused: blocked, served by the next
+        self.assertEqual(len(self.a.seen), 1)
+        self.readings[self.a.url] = LookupError("token expired")
+        self.pool.snapshot()[0]["verify_at"] = 0.0
+        changes = self.pool.verify(self.fetch)
+        self.assertEqual(changes, [("main", "unreadable:LookupError")])
+        self.a.answer = lambda: (200, OK, {})
+        self.turn()
+        self.assertEqual(len(self.a.seen), 2)
+
+    def test_a_refusal_keeps_a_readable_account_out_until_its_reset(self):
+        self.a.answer = lambda: usage_limit(reset_in=5 * 86400)
+        self.turn()
+        # Uncapped, since it will be looked at again in an hour.
+        self.assertGreater(self.pool.status()[0]["blocked_for"], 4 * 86400)
+        self.assertGreater(self.pool.snapshot()[0]["verify_at"], time.time() + 3000)
+
+    def test_an_account_without_a_login_file_is_not_read_and_stays_capped(self):
+        self.pool.snapshot()[0]["auth"] = None
+        self.pool.snapshot()[1]["auth"] = None
+        self.assertEqual(self.pool.verify(self.fetch), [])
+        self.assertEqual(self.calls, [])
+        self.a.answer = lambda: usage_limit(reset_in=5 * 86400)
+        self.turn()
+        self.assertLessEqual(self.pool.status()[0]["blocked_for"], gpt.MAX_BLOCK)
+
+    def test_a_removed_account_does_not_break_a_pass(self):
+        gone = self.pool.snapshot()[1]
+        self.readings[self.a.url] = reading()
+        orig = self.fetch
+
+        def fetch(auth):
+            if auth.endswith(gone["name"]):
+                self.pool.accounts[:] = self.pool.accounts[:1]
+            return orig(auth)
+        self.pool.verify(fetch)
+        self.assertEqual(len(self.pool.snapshot()), 1)
+
+
+class SpentShapeTests(unittest.TestCase):
+
+    def test_what_counts_as_spent(self):
+        self.assertIsNone(gpt.spent(reading()))
+        self.assertIsNone(gpt.spent({}))
+        self.assertGreater(gpt.spent(reading(spent=True)), time.time())
+        self.assertEqual(gpt.spent({"rate_limit": {"limit_reached": True}}), 0.0)
+        self.assertEqual(gpt.spent({"rate_limit": {"allowed": False}}), 0.0)
+        full = {"rate_limit": {"primary_window": {"used_percent": 100, "reset_at": 100},
+                               "secondary_window": {"used_percent": 100, "reset_at": 900}}}
+        self.assertEqual(gpt.spent(full), 900.0)       # back when the last one reopens
+        part = {"rate_limit": {"primary_window": {"used_percent": 100, "reset_at": 100},
+                               "secondary_window": {"used_percent": 20, "reset_at": 900}}}
+        self.assertEqual(gpt.spent(part), 100.0)
+
+    def test_the_first_account_reads_the_default_sidecars_login_only(self):
+        with tempfile.TemporaryDirectory() as data, \
+                mock.patch.dict(os.environ, {"CCPROXY_GPT_UPSTREAMS": ""}):
+            default = gpt.load_accounts(data, gpt.DEFAULT_PRIMARY)[0]
+            self.assertTrue(default["auth"].endswith(os.path.join("codex", "auth.json")))
+            self.assertIsNone(gpt.load_accounts(data, "http://127.0.0.1:9999")[0]["auth"])
+
+    def test_the_login_is_never_refreshed_or_read_when_expired(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "auth.json")
+            with open(path, "w") as fh:
+                json.dump({"access": "a", "accountId": "x", "refresh": "r",
+                           "expires": (time.time() - 10) * 1000}, fh)
+            with self.assertRaises(LookupError):
+                gpt.usage_headers(path)
+            with open(path, "w") as fh:
+                json.dump({"access": "a", "accountId": "x", "refresh": "r",
+                           "expires": (time.time() + 1000) * 1000}, fh)
+            headers = gpt.usage_headers(path)
+            self.assertNotIn("r", headers.values())    # the refresh token is never used
+
+
 class SingleAccountTests(Base):
     accounts = 1
 
