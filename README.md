@@ -685,6 +685,12 @@ last non-routine log lines streaming underneath. `GET /api/stats` returns the
 same figures as JSON. The log is re-read on demand and cached for a few seconds,
 so several open tabs cost one pass.
 
+### Re-reading the ChatGPT accounts now
+
+The service re-reads a blocked account's usage once an hour. After a manual
+reset, `POST http://127.0.0.1:8316/api/gpt/recheck` (loopback only) reads every
+account at once and returns what changed and the current order.
+
 ## Restarting the service without cutting a turn
 
 A service running older code than the files on disk is replaced by the next

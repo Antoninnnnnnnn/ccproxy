@@ -236,6 +236,15 @@ class UsageReadingTests(Base):
         # No request was refused to find that out.
         self.assertEqual((len(self.a.seen), len(self.b.seen)), (0, 1))
 
+    def test_recheck_lets_a_reset_account_back_in_before_the_hour(self):
+        self.readings[self.a.url] = reading(spent=True)
+        self.pool.verify(self.fetch)
+        self.readings[self.a.url] = reading()        # reset by hand, minutes later
+        self.assertEqual(self.pool.verify(self.fetch), [])   # not due: still blocked
+        self.assertEqual(self.pool.recheck(self.fetch), [("main", "back")])
+        self.turn()
+        self.assertEqual(len(self.a.seen), 1)
+
     def test_an_account_with_quota_is_left_alone(self):
         self.assertEqual(self.pool.verify(self.fetch), [])
         self.turn()
@@ -340,6 +349,21 @@ class SpentShapeTests(unittest.TestCase):
             self.assertNotIn("r", headers.values())    # the refresh token is never used
 
 
+class StatusTests(Base):
+
+    def test_the_dashboard_sees_which_account_serves_and_which_are_out(self):
+        self.assertEqual([(r["name"], r["active"]) for r in self.pool.status()],
+                         [("main", True), ("gpt2", False)])
+        self.a.answer = usage_limit
+        self.turn()
+        rows = self.pool.status()
+        self.assertEqual([(r["name"], r["active"]) for r in rows],
+                         [("main", False), ("gpt2", True)])
+        self.assertGreater(rows[0]["blocked_for"], 0)
+        self.expire()
+        self.assertEqual([r["active"] for r in self.pool.status()], [True, False])
+
+
 class SingleAccountTests(Base):
     accounts = 1
 
@@ -440,3 +464,35 @@ class AccountListTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProgressSummaryRerouteTests(unittest.TestCase):
+    def body(self, sig):
+        think = {"type": "thinking", "thinking": "x", "signature": sig}
+        msgs = [{"role": "user", "content": "task"}]
+        for i in range(10):
+            msgs += [{"role": "assistant", "content": [think, {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {}}]},
+                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok"}]}]
+        msgs.append({"role": "user", "content": "Describe the agent's most recent action in 3-5 words using present tense"})
+        return {"model": "claude-haiku-5-5", "messages": msgs, "thinking": {"type": "enabled"}}
+
+    def test_gpt_and_kimi_histories_go_to_their_cheap_model(self):
+        import ccproxy
+        b = self.body("ccp:abc")
+        self.assertEqual(ccproxy.progress_summary_reroute(b), "gpt-6-luna")
+        self.assertLessEqual(len(b["messages"]), 12)
+        first = b["messages"][0]
+        self.assertEqual(first["role"], "user")
+        self.assertIsInstance(first["content"], str)
+        self.assertGreaterEqual(len(b["messages"]), 10)
+        self.assertEqual(b["messages"][1]["role"], "assistant")
+        self.assertNotIn("thinking", b)
+        self.assertEqual(ccproxy.progress_summary_reroute(self.body("kimi:abc")), "kimi-k3")
+
+    def test_claude_history_or_other_request_is_left_alone(self):
+        import ccproxy
+        self.assertIsNone(ccproxy.progress_summary_reroute(self.body("EsAB")))
+        b = self.body("ccp:abc"); b["model"] = "claude-opus-5-5"
+        self.assertIsNone(ccproxy.progress_summary_reroute(b))
+        b = self.body("ccp:abc"); b["messages"][-1]["content"] = "hello"
+        self.assertIsNone(ccproxy.progress_summary_reroute(b))

@@ -328,6 +328,14 @@ class Pool:
                       flush=True)
         return changes
 
+    def recheck(self, fetch=fetch_usage):
+        """Read every account's usage now instead of when each is next due (a
+        quota reset by hand, `ccforce r`). Returns verify()'s changes."""
+        with self.lock:
+            for a in self.accounts:
+                a["verify_at"] = 0.0
+        return self.verify(fetch)
+
     def watch(self, fetch=fetch_usage, tick=60.0, first_after=3.0):
         """The service's background check: a first reading soon after it starts,
         then whatever is due, looked at every `tick`. Never raises."""
@@ -345,9 +353,16 @@ class Pool:
         now = time.time()
         with self.lock:
             self._rescan(now)
-            return [{"name": a["name"], "url": a["url"],
-                     "blocked_for": max(0, round(a["blocked_until"] - now))}
+            rows = [{"name": a["name"], "url": a["url"],
+                     "blocked_for": max(0, round(a["blocked_until"] - now)),
+                     "active": False}
                     for a in self.accounts]
+            # The one the next turn goes to: the first that is not out.
+            for row in rows:
+                if not row["blocked_for"]:
+                    row["active"] = True
+                    break
+            return rows
 
 
 # --- ccproxy --gpt-add / --gpt-list / --gpt-remove ----------------------------

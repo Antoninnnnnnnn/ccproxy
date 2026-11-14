@@ -739,6 +739,72 @@ def _foreign(block):
                 FOREIGN_SIGNATURE_PREFIXES))
 
 
+# Claude Code labels each running subagent with a 3-5 word activity line, asked of
+# a small claude-haiku model with the subagent's own history attached. For a GPT
+# or Kimi subagent that would spend claude.ai quota on a caption, so it is
+# answered by the cheapest model of the subagent's own family instead.
+PROGRESS_SUMMARY_MARK = "most recent action in 3-5 words"
+PROGRESS_SUMMARY_KEEP = 12
+PROGRESS_SUMMARY_MODELS = {FOREIGN_SIGNATURE_PREFIX: "gpt-6-luna",
+                           kimi.SIGNATURE_PREFIX: "kimi-k3"}
+
+
+def _message_text(message):
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content
+                        if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def progress_summary_reroute(body):
+    """For a subagent's activity caption asked of claude-haiku, return the model
+    that should answer it (and cut the body down in place); otherwise None.
+
+    Only a history carrying GPT- or Kimi-signed thinking is rerouted: a Claude
+    subagent keeps its Haiku caption. The history is cut to its last few
+    messages, starting on a plain user turn so no tool result is orphaned: a
+    caption needs the latest action, not 600k tokens.
+    """
+    messages = body.get("messages")
+    if (not str(body.get("model") or "").startswith("claude-haiku")
+            or not isinstance(messages, list) or len(messages) < 2
+            or PROGRESS_SUMMARY_MARK not in _message_text(messages[-1])):
+        return None
+    target = None
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        for b in content if isinstance(content, list) else ():
+            if _foreign(b):
+                sig = str(b.get("signature"))
+                target = next(v for k, v in PROGRESS_SUMMARY_MODELS.items()
+                              if sig.startswith(k))
+    if target is None:
+        return None
+    start = max(0, len(messages) - PROGRESS_SUMMARY_KEEP)
+    # Begin on an assistant turn (its tool results follow it) or a plain user
+    # turn; a leading tool result would have no tool call to answer.
+    while start < len(messages) - 1:
+        m = messages[start]
+        content = m.get("content") if isinstance(m, dict) else None
+        if m.get("role") == "assistant" or not (
+                isinstance(content, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result"
+                    for b in content)):
+            break
+        start += 1
+    kept = messages[start:]
+    if kept[0].get("role") != "user":
+        kept = [{"role": "user", "content": "(earlier history omitted)"}] + kept
+    body["messages"] = kept
+    body.pop("thinking", None)
+    body.pop("context_management", None)
+    return target
+
+
+
 def strip_foreign_thinking(body, keep_text=False):
     """Take GPT- or Kimi-signed thinking out of a history bound for another
     upstream.
@@ -4857,7 +4923,13 @@ class Handler(BaseHTTPRequestHandler):
                                    "blocked_for": max(0, round(
                                        a.get("blocked_until", 0) - time.time()))}
                                   for a in _accounts],
-                              "kimi": kimi_status()}
+                              "kimi": kimi_status(),
+                              # ChatGPT accounts in priority order, which one
+                              # serves now and which are out of quota.
+                              "gpt": [{"name": a["name"],
+                                       "blocked_for": a["blocked_for"],
+                                       "active": a["active"]}
+                                      for a in GPT_POOL.status()]}
         payload["active_requests"] = live_requests()
         payload["tail"] = _log_tail(60)
         self.send_json(200, payload)
@@ -5044,6 +5116,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/gpt/recheck":
+            # `ccforce r`: re-read every ChatGPT account's usage now. Local API
+            # port only (the published dashboard port answers no POST).
+            host = (self.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
+            if type(self) is not Handler or host not in ("127.0.0.1", "localhost", "::1"):
+                self.send_error_json(403, "permission_error", "local only")
+                return
+            changes = GPT_POOL.recheck(_gpt_fetch_usage)
+            self.send_json(200, {"changes": [list(c) for c in changes],
+                                 "gpt": GPT_POOL.status()})
+            return
         if path not in ("/v1/messages", "/v1/messages/count_tokens",
                         "/v1/responses"):
             self.send_error_json(404, "not_found_error", "Not found")
@@ -5136,6 +5219,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.relay(raw, model, CODEX_UPSTREAM + "/responses", "codex")
             return
+
+        if path == "/v1/messages" and not path.endswith("count_tokens"):
+            rerouted = progress_summary_reroute(body)
+            if rerouted:
+                print(f"route=caption {model} -> {rerouted}", flush=True)
+                model = rerouted
+                body["model"] = model
+                raw = json.dumps(body).encode()
 
         if model.startswith("gpt-"):
             # The sidecar spends a ChatGPT login it holds, so the same rule as

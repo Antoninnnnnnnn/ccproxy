@@ -187,6 +187,7 @@ button.t:focus-visible{outline:2px solid var(--s1);outline-offset:2px}
     <span>en vol <b id="inflight">—</b></span>
     <span>uptime <b id="uptime">—</b></span>
     <span>comptes <b id="accounts">—</b></span>
+    <span>gpt <b id="gpt">—</b></span>
     <span>kimi <b id="kimi">—</b></span>
     <button class="t" id="theme" type="button">thème</button>
   </div>
@@ -499,6 +500,12 @@ function render(d){
       : a.excluded ? `${a.name} (exclu : ${a.excluded})`
       : a.blocked_for ? `${a.name} (bloqué ${dur(a.blocked_for)})` : a.name
   ).join(", ") || "—";
+  // Comptes ChatGPT, dans l'ordre de priorité : celui qui sert maintenant, et ceux
+  // dont le quota est épuisé (ils reviennent à leur reset, relu toutes les heures).
+  $("gpt").textContent = (sv.gpt || []).map(a =>
+    a.blocked_for ? `${a.name} (épuisé, ${dur(a.blocked_for)})`
+      : a.active ? `${a.name} (actif)` : a.name
+  ).join(" → ") || "—";
   // Comptes Kimi : la part consommée des fenêtres 5 h et mensuelle, lue chez
   // Kimi par le service, ou l'état qui les sort de la rotation.
   $("kimi").textContent = (sv.kimi || []).map(a =>
