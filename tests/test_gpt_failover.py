@@ -496,3 +496,16 @@ class ProgressSummaryRerouteTests(unittest.TestCase):
         self.assertIsNone(ccproxy.progress_summary_reroute(b))
         b = self.body("ccp:abc"); b["messages"][-1]["content"] = "hello"
         self.assertIsNone(ccproxy.progress_summary_reroute(b))
+
+
+class UsageLineTests(unittest.TestCase):
+    def test_line_counts_cache_both_ways(self):
+        import ccproxy
+        s = ccproxy.UsageSniffer()
+        s.observe({"type": "message_start", "message": {"usage": {
+            "input_tokens": 12, "cache_read_input_tokens": 500,
+            "cache_creation_input_tokens": 30}}})
+        s.observe({"type": "message_delta", "usage": {"output_tokens": 77}})
+        self.assertEqual(ccproxy.usage_line(s.usage),
+                         " tokens in=12 cache_read=500 cache_write=30 out=77")
+        self.assertEqual(ccproxy.usage_line({}), "")

@@ -3315,6 +3315,17 @@ class UsageSniffer:
         return sum(self.usage.values())
 
 
+def usage_line(usage):
+    """` tokens in=… cache_read=… cache_write=… out=…` for a request log line, or
+    nothing when the upstream reported none. `in` is the uncached input."""
+    if not usage:
+        return ""
+    return (f" tokens in={usage.get('input_tokens', 0)}"
+            f" cache_read={usage.get('cache_read_input_tokens', 0)}"
+            f" cache_write={usage.get('cache_creation_input_tokens', 0)}"
+            f" out={usage.get('output_tokens', 0)}")
+
+
 class CompactProfile:
     """Who a compaction answers to: the budget it reduces to, the summariser
     that writes the summary, the model that summariser runs on, and the
@@ -5116,6 +5127,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_POST(self):
         path = urlsplit(self.path).path
+        self.last_usage = {}
         if path == "/api/gpt/recheck":
             # `ccforce r`: re-read every ChatGPT account's usage now. Local API
             # port only (the published dashboard port answers no POST).
@@ -5756,6 +5768,7 @@ class Handler(BaseHTTPRequestHandler):
                     outcome = str(response.status_code)
                     return
                 sniff = UsageSniffer()
+                self.last_usage = sniff.usage
 
                 def chunks(resp=response, sniff=sniff):
                     for chunk in response_chunks(resp):
@@ -5909,7 +5922,8 @@ class Handler(BaseHTTPRequestHandler):
             if response is not None:
                 response.close()
             print(f"route={label} model={model} status={outcome} "
-                  f"advisor_calls={calls} in {time.time() - started_at:.1f}s",
+                  f"advisor_calls={calls} in {time.time() - started_at:.1f}s"
+                  f"{usage_line(getattr(self, 'last_usage', None))}",
                   flush=True)
             self.close_connection = True
 
@@ -5956,6 +5970,7 @@ class Handler(BaseHTTPRequestHandler):
         """
         prefix, exposed = b"", False
         sniff = UsageSniffer()
+        self.last_usage = sniff.usage
         error = None
         transport = None
         try:
@@ -6182,6 +6197,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Counted by the on_usage call after the body, as for any
                 # other non-streamed response.
                 sniff = UsageSniffer()
+                self.last_usage = sniff.usage
                 try:
                     sniff.observe(json.loads(rewritten))
                 except ValueError:
@@ -6192,10 +6208,11 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command != "HEAD":
                 # Behind headers of our own, the body has to be plain: the
                 # upstream's Content-Encoding was never relayed.
-                sniff = (UsageSniffer() if on_usage is not None
-                         and response.status_code == 200
+                sniff = (UsageSniffer() if response.status_code == 200
                          and not response.headers.get("content-encoding")
                          else None)
+                if sniff is not None:
+                    self.last_usage = sniff.usage
                 for chunk in response.raw.stream(65536, decode_content=committed):
                     if sniff is not None and chunk:
                         sniff.feed(chunk)
@@ -6210,7 +6227,8 @@ class Handler(BaseHTTPRequestHandler):
                     and consumed is None and sniff is not None and sniff.total):
                 on_usage(sniff.total)
             print(f"route={label} model={model} status={outcome} "
-                  f"in {time.time() - relay_started:.1f}s",
+                  f"in {time.time() - relay_started:.1f}s"
+                  f"{usage_line(getattr(self, 'last_usage', None))}",
                   flush=True)
         except (BrokenPipeError, ConnectionResetError):
             print(f"route={label} model={model} status=client_disconnected "
