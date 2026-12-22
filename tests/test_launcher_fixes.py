@@ -315,9 +315,13 @@ class ValidateEnvTests(unittest.TestCase):
             self.assertTrue(launcher._validate_ccproxy_env())
 
     def test_a_bad_port_falls_back_instead_of_crashing(self):
+        # Set here rather than read from the caller's shell, where a valid
+        # CCPROXY_PORT failed the test and none at all proved nothing.
         stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
+        with mock.patch.dict(os.environ, {"CCPROXY_PORT": "abc"}, clear=False), \
+             contextlib.redirect_stderr(stderr):
             self.assertEqual(launcher._port_env("CCPROXY_PORT", 8316), 8316)
+        self.assertIn("CCPROXY_PORT", stderr.getvalue())
 
     def test_a_fractional_value_is_rejected_for_an_int_only_setting(self):
         # ccproxy.py parses CCPROXY_RATE_WAIT with int(), not float(): a value

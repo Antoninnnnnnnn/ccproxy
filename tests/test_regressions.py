@@ -922,7 +922,12 @@ class HoldTests(unittest.TestCase):
         body = {"model": "swe-2-max", "stream": stream, "max_tokens": 16,
                 "messages": [{"role": "user", "content": "hi"}]}
         sock = KeepaliveTests.Sock()
+        # An account of its own: with the machine's real ones, a machine with
+        # no Devin login gave the turn back before anything could be retried.
+        acct = {"name": "a", "key": "k", "blocked_until": 0.0, "path": None}
         with mock.patch.object(ccproxy, "chat_stream", fake), \
+             mock.patch.object(ccproxy, "_accounts", [acct]), \
+             mock.patch.object(ccproxy, "_maybe_rescan", lambda: None), \
              mock.patch.object(ccproxy.time, "sleep", lambda s: None):
             result = ccproxy.run_swe(body, sock if stream else None)
         return calls, result, sock.buf.decode()
