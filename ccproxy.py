@@ -5281,6 +5281,9 @@ class Handler(BaseHTTPRequestHandler):
                   flush=True)
         if repaired:
             raw = json.dumps(body).encode()
+        # Only the bytes are relayed. This frame lives as long as the answer
+        # streams, and the parsed copy of a long history weighs more than them.
+        body = None
         self.relay(raw, model, CLAUDE_UPSTREAM + self.path, "claude")
 
     def serve_swe(self, body):
